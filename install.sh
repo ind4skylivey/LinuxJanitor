@@ -77,6 +77,42 @@ show_spinner() {
     printf "    \b\b\b\b"
 }
 
+install_logo() {
+    local logo_dir="${XDG_DATA_HOME:-$HOME/.local/share}/linuxjanitor"
+    local logo_path="$logo_dir/linuxjanitor-logo.png"
+    local installer_path="" local_logo="" tmp="" installed=false
+
+    echo ""
+    echo -e "${ICON_ACTION} Installing logo..."
+
+    if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+        installer_path=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null) || installer_path=""
+        if [ -n "$installer_path" ]; then
+            local_logo="$(dirname -- "$installer_path")/assets/linuxjanitor-logo.png"
+        fi
+    fi
+
+    if mkdir -p "$logo_dir" 2>/dev/null && [ ! -d "$logo_path" ] &&
+       tmp=$(mktemp "$logo_dir/.linuxjanitor-logo.XXXXXX" 2>/dev/null); then
+        if [ -n "$local_logo" ] && [ -f "$local_logo" ] && [ -r "$local_logo" ] &&
+           [ -s "$local_logo" ] && cp -- "$local_logo" "$tmp" 2>/dev/null; then
+            installed=true
+        elif $DOWNLOAD_CMD "$REPO_RAW_URL/assets/linuxjanitor-logo.png" > "$tmp" 2>/dev/null; then
+            installed=true
+        fi
+
+        if [ "$installed" = true ] && [ -s "$tmp" ] &&
+           chmod 644 "$tmp" 2>/dev/null && mv -f -- "$tmp" "$logo_path" 2>/dev/null; then
+            echo -e "    ${ICON_OK} ${GREEN}Logo installed:${NC} ${WHITE}$logo_path${NC}"
+            return 0
+        fi
+        rm -f -- "$tmp" 2>/dev/null || true
+    fi
+
+    echo -e "    ${ICON_WARN} ${YELLOW}Logo could not be installed; continuing installation.${NC}"
+    return 0
+}
+
 # --- Main Execution ---
 
 print_banner
@@ -146,6 +182,9 @@ echo ""
 echo -e "${ICON_ACTION} Setting executable permissions..."
 chmod +x "$INSTALL_PATH" && echo -e "    ${ICON_OK} Permissions updated (chmod +x)."
 sleep 0.3
+
+# Optional logo
+install_logo
 
 # 6. Path Check
 echo ""

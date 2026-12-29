@@ -188,7 +188,7 @@ show_spinner() {
 }
 
 command_exists() { command -v "$1" >/dev/null 2>&1; }
-is_root() { [ "$(id -u)" -eq 0; }
+is_root() { [ "$(id -u)" -eq 0 ]; }
 
 # Get home directory for any user
 get_user_home() {
@@ -1121,6 +1121,10 @@ clean_old_kernels() {
 # --- STANDARD CLEANUP WRAPPERS ---
 
 clean_package_cache() {
+    if [ "${OPTIN_PACCACHE:-false}" = true ]; then
+        interactive_paccache
+        return 0
+    fi
     [ "${CONFIG["enable_package_cache"]}" != "true" ] && return 0
     print_status "Cleaning package cache..."
 
@@ -1343,28 +1347,1185 @@ run_cleanup_logic() {
 }
 
 ################################################################################
+# OPT-IN CLEANERS
+# Each module lists its candidates, asks for explicit confirmation, and honors
+# --dry-run. They never run as part of the automatic cleanup levels, and they
+# never touch container runtimes.
+################################################################################
+
+OPTIN_MENU=false
+OPTIN_SNAPPER=false
+OPTIN_PACCACHE=false
+OPTIN_RUST=false
+OPTIN_PROTONPLUS=false
+SNAPPER_DAYS_CLI=""
+RUST_PATHS_CLI=""
+RUST_EXCLUDES_CLI=""
+OPTIN_APPLY=false
+OPTIN_AUTHORIZED=false
+OPTIN_MAXDEPTH_CLI=""
+OPTIN_MENU_PHASE=""
+OPTIN_SAVED_PACCACHE=""
+
+optin_requested() {
+    [ "$OPTIN_MENU" = true ] || [ "$OPTIN_SNAPPER" = true ] || [ "$OPTIN_PACCACHE" = true ] || [ "$OPTIN_RUST" = true ] || [ "$OPTIN_PROTONPLUS" = true ]
+}
+
+# Optional settings file. Values are read, never executed.
+optin_config_file() {
+    printf '%s' "${CLEANUP_OPTIN_CONFIG:-$TARGET_HOME/.config/system-cleanup-enhanced.conf}"
+}
+
+optin_config_value() {
+    local key="$1"
+    local file
+    file=$(optin_config_file)
+    [ -f "$file" ] || return 0
+    local line k v
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=$(trim_whitespace "$line")
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        [[ "$line" != *=* ]] && continue
+        k=$(trim_whitespace "${line%%=*}")
+        v=$(trim_whitespace "${line#*=}")
+        v="${v%\"}"; v="${v#\"}"
+        v="${v%\'}"; v="${v#\'}"
+        if [ "$k" = "$key" ]; then
+            printf '%s' "$v"
+            return 0
+        fi
+    done < "$file"
+}
+
+# Explicit confirmation for opt-in modules.
+# Dry-run, automatic mode (-y), and non-terminal input never confirm a deletion.
+confirm_opt_in() {
+    local question="$1"
+    if [ "$DRY_RUN_MODE" = true ] || [ "$OPTIN_AUTHORIZED" != true ]; then
+        return 1
+    fi
+    if [ "$AUTO_YES" = true ]; then
+        print_warning "Automatic mode (-y) does not confirm opt-in deletions. Skipped."
+        return 1
+    fi
+    if [ ! -t 0 ]; then
+        print_warning "No terminal available for confirmation. Skipped."
+        return 1
+    fi
+    local answer=""
+    read -r -p "$(echo -e "${CYAN}${question}${NC} [y/N]: ")" answer || answer=""
+    [[ "$answer" =~ ^[Yy]$ ]]
+}
+
+optin_prompt_value() {
+    local question="$1"
+    local current="$2"
+    local answer=""
+    if [ "$INTERACTIVE_MODE" = true ] && [ -t 0 ] && [ "$AUTO_YES" != true ]; then
+        read -r -p "$(echo -e "${CYAN}${question}${NC} [${current}]: ")" answer || answer=""
+    fi
+    if [ -n "$answer" ]; then
+        printf '%s' "$answer"
+    else
+        printf '%s' "$current"
+    fi
+}
+
+resolve_snapper_days() {
+    local days=""
+    if [ -n "$SNAPPER_DAYS_CLI" ]; then
+        days="$SNAPPER_DAYS_CLI"
+    elif [ -n "${CLEANUP_SNAPPER_DAYS:-}" ]; then
+        days="$CLEANUP_SNAPPER_DAYS"
+    else
+        days=$(optin_config_value "CLEANUP_SNAPPER_DAYS")
+    fi
+    [[ "$days" =~ ^[0-9]+$ ]] || days="7"
+    if [ -z "$SNAPPER_DAYS_CLI" ]; then
+        days=$(optin_prompt_value "Delete snapshots older than how many days?" "$days")
+        [[ "$days" =~ ^[0-9]+$ ]] || days="7"
+    fi
+    printf '%s' "$days"
+}
+
+# Read snapper CSV from stdin and print candidates older than N days.
+# Output: id<TAB>date<TAB>description
+# Never prints snapshot 0, the current/default snapshot, or rows without a date.
+snapper_candidates_from_csv() {
+    local days="$1"
+    local now="${2:-$(date +%s)}"
+    DAYS="$days" NOW="$now" python3 -c '
+import csv, os, sys, datetime
+
+days = int(os.environ["DAYS"])
+now = int(os.environ["NOW"])
+cutoff = now - days * 86400
+
+rows = list(csv.reader(sys.stdin))
+if not rows:
+    sys.exit(0)
+
+header = [h.strip().lower() for h in rows[0]]
+start = 0
+if header and not header[0].lstrip("#").strip().isdigit():
+    start = 1
+else:
+    header = []
+
+def col(row, name, fallback):
+    if header and name in header:
+        idx = header.index(name)
+        return row[idx].strip() if idx < len(row) else ""
+    return row[fallback].strip() if fallback < len(row) else ""
+
+def parse_date(value):
+    value = value.strip()
+    if not value:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.datetime.strptime(value, fmt).timestamp()
+        except ValueError:
+            pass
+    try:
+        return datetime.datetime.fromisoformat(value).timestamp()
+    except ValueError:
+        return None
+
+for row in rows[start:]:
+    if not row:
+        continue
+    raw_id = col(row, "#", 0).lstrip("#").strip()
+    marked = raw_id
+    raw_id = raw_id.replace("*", "").strip()
+    if not raw_id.isdigit():
+        continue
+    if int(raw_id) == 0:
+        continue
+    joined = " ".join(cell.strip().lower() for cell in row)
+    if "*" in marked or "current" in joined or "default" in joined:
+        continue
+    if header and "active" in header:
+        active = col(row, "active", -1).lower()
+        if active in ("yes", "true", "*"):
+            continue
+    date_text = col(row, "date", 3)
+    stamp = parse_date(date_text)
+    if stamp is None:
+        continue
+    if stamp < cutoff:
+        desc = col(row, "description", 6).replace("\t", " ")
+        print(f"{int(raw_id)}\t{date_text}\t{desc}")
+'
+}
+
+snapper_list_csv() {
+    local config="$1"
+    if [ "$(id -u)" -eq 0 ]; then
+        snapper --csvout --iso -c "$config" list
+    elif sudo -n true >/dev/null 2>&1; then
+        sudo -n snapper --csvout --iso -c "$config" list
+    else
+        sudo snapper --csvout --iso -c "$config" list
+    fi
+}
+
+
+OPTIN_GUARDED_PATH=""
+
+resolve_optin_maxdepth() {
+    local depth="${OPTIN_MAXDEPTH_CLI:-}"
+    [ -n "$depth" ] || depth="${CLEANUP_OPTIN_MAXDEPTH:-}"
+    [ -n "$depth" ] || depth=$(optin_config_value "CLEANUP_OPTIN_MAXDEPTH")
+    [ -n "$depth" ] || depth=6
+    if ! [[ "$depth" =~ ^[0-9]{1,3}$ ]] || [ "$((10#$depth))" -lt 1 ] || [ "$((10#$depth))" -gt 100 ]; then
+        print_warning "Invalid scan depth: $depth. Use an integer from 1 to 100." >&2
+        return 1
+    fi
+    printf '%s' "$((10#$depth))"
+}
+
+# optin_guard_path root|rust|protonplus|protonroot PATH [ROOTS]
+optin_guard_path() {
+    local kind="$1" path="$2" roots="${3-}" result excludes=""
+    OPTIN_GUARDED_PATH=""
+    if ! command_exists python3; then
+        print_warning "python3 is required to validate cleanup paths. Stopped." >&2
+        return 1
+    fi
+    if [ "$kind" = rust ]; then
+        excludes=$(resolve_rust_excludes)
+    fi
+    if result=$(python3 - "$kind" "$path" "$roots" "$TARGET_HOME" "$excludes" <<'PY'
+import os, sys, fnmatch, stat, re
+
+kind, path, roots, home, excludes = sys.argv[1:]
+critical = [
+    "/etc", "/usr", "/boot", "/bin", "/sbin", "/lib", "/lib64",
+    "/proc", "/sys", "/dev", "/run",
+    "/var/lib", "/var/log", "/var/db", "/var/run", "/var/spool",
+]
+
+def within(child, parent):
+    return child != parent and child.startswith(parent.rstrip("/") + "/")
+
+def protected(p):
+    return p in ("/", "/var") or any(p == c or within(p, c) for c in critical)
+
+def refuse(reason):
+    raise ValueError(reason)
+
+try:
+    if not home.startswith("/") or not os.path.isdir(home):
+        refuse("user home cannot be resolved")
+    home_real = os.path.realpath(home)
+    if protected(home_real):
+        refuse("user home is a critical system path")
+
+    def physical(p):
+        if not p or not p.startswith("/"):
+            refuse("missing or non-absolute path")
+        if any(c in p for c in "\n\r\t"):
+            refuse("unsupported control characters")
+        canonical = os.path.realpath(p)
+        lexical = os.path.normpath(p)
+        if protected(canonical) or protected(lexical):
+            refuse("critical system path: " + canonical)
+        base = home.rstrip("/")
+        if p == home or (base and p.startswith(base + "/")):
+            current = home_real
+            rest = p[len(home):]
+        else:
+            current = "/"
+            rest = p
+        for component in rest.split("/"):
+            if not component:
+                continue
+            if component in (".", ".."):
+                refuse("unsafe path component")
+            current = os.path.join(current, component)
+            if os.path.islink(current):
+                refuse("symlink: " + current + " -> " + os.path.realpath(current))
+        if os.path.realpath(current) != canonical:
+            refuse("path cannot be resolved safely")
+        return canonical
+
+    canonical = physical(path)
+
+    if kind == "root":
+        pass
+    elif kind == "rust":
+        allowed = []
+        for root in roots.split(":"):
+            if not root:
+                continue
+            try:
+                resolved_root = physical(root)
+            except ValueError:
+                continue
+            if within(canonical, resolved_root):
+                allowed.append(resolved_root)
+        if not allowed:
+            refuse("outside allowed Rust scan roots")
+        if os.path.basename(path.rstrip("/")) != "target" or os.path.basename(canonical) != "target":
+            refuse("directory is not named target")
+        if not stat.S_ISDIR(os.lstat(canonical).st_mode):
+            refuse("not a real directory")
+        parent = os.path.dirname(canonical)
+        manifest = os.path.join(parent, "Cargo.toml")
+        if os.path.islink(manifest) or not os.path.isfile(manifest):
+            refuse("missing regular sibling Cargo.toml")
+
+        for p in (path, canonical, parent):
+            for protected_dir in (
+                os.path.join(home, ".cargo"), os.path.join(home, ".rustup"),
+                os.path.join(home_real, ".cargo"), os.path.join(home_real, ".rustup"),
+            ):
+                if p == protected_dir or within(p, protected_dir):
+                    refuse("excluded Rust path")
+            if any(c in ("Steam", "steamapps", ".steam") for c in p.split("/")):
+                refuse("excluded Steam path")
+            for pattern in excludes.split(":"):
+                if pattern and (fnmatch.fnmatchcase(p, pattern) or fnmatch.fnmatchcase(p, pattern + "/*")):
+                    refuse("excluded Rust path")
+
+        device = os.lstat(canonical).st_dev
+        def walk_error(error):
+            raise error
+        with open("/proc/self/mountinfo", encoding="utf-8") as mounts:
+            for line in mounts:
+                fields = line.split()
+                if len(fields) > 4:
+                    mount = fields[4]
+                    for code, value in (("040", " "), ("011", chr(9)), ("012", chr(10)), ("134", chr(92))):
+                        mount = mount.replace(chr(92) + code, value)
+                    if mount == canonical or within(mount, canonical):
+                        refuse("contains a mounted filesystem: " + mount)
+        for current, dirs, files in os.walk(canonical, followlinks=False, onerror=walk_error):
+            for name in dirs + files:
+                item = os.path.join(current, name)
+                if os.path.islink(item):
+                    resolved = os.path.realpath(item)
+                    if protected(resolved) or not any(resolved == r or within(resolved, r) for r in allowed):
+                        refuse("contains a symlink outside allowed scope: " + item + " -> " + resolved)
+                elif os.lstat(item).st_dev != device:
+                    refuse("contains another filesystem: " + item)
+    elif kind in ("protonplus", "protonroot"):
+        archives = physical(os.path.join(home, ".cache", "ProtonPlus", "archives"))
+        if not within(archives, home_real):
+            refuse("archive directory is outside user home")
+        if kind == "protonroot":
+            if canonical != archives or not os.path.isdir(canonical):
+                refuse("not the ProtonPlus archive directory")
+        else:
+            if not within(canonical, archives):
+                refuse("outside " + archives)
+            if not stat.S_ISREG(os.lstat(canonical).st_mode):
+                refuse("not a regular archive file")
+    else:
+        refuse("unknown cleanup module")
+except (ValueError, OSError) as error:
+    print(str(error), file=sys.stderr)
+    sys.exit(1)
+print(canonical)
+PY
+    ); then
+        OPTIN_GUARDED_PATH="$result"
+        return 0
+    fi
+    print_warning "Refusing unsafe path: $path. Stopped." >&2
+    return 1
+}
+
+optin_human_bytes() {
+    awk -v n="$1" 'BEGIN {
+        if (n < 1024) { printf "%d B", n; exit }
+        split("KiB MiB GiB TiB", u, " ")
+        i=1; n=n/1024
+        while (n >= 1024 && i < 4) { n=n/1024; i++ }
+        printf "%.1f %s", n, u[i]
+    }'
+}
+
+optin_final_summary() {
+    echo
+    print_header "Final summary: $1"
+    printf '%s\n' "$2"
+    printf 'Total reclaimable size: %s\n' "$3"
+    echo
+}
+
+
+run_optin_snapper_read() {
+    if [ "$(id -u)" -eq 0 ]; then
+        snapper "$@"
+    elif sudo -n true >/dev/null 2>&1; then
+        sudo -n snapper "$@"
+    else
+        sudo snapper "$@"
+    fi
+}
+
+snapper_size_summary() {
+    local config="$1" usage
+    shift
+    if usage=$(run_optin_snapper_read --csvout -c "$config" list --columns number,used-space 2>/dev/null); then
+        printf '%s\n' "$usage" | python3 -c '
+import csv, re, sys
+values = {}
+for row in csv.reader(sys.stdin):
+    if len(row) >= 2:
+        key = row[0].strip().lstrip("#")
+        if key.isdigit():
+            values[str(int(key))] = row[1].strip()
+units = {"": 1, "B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3,
+         "TiB": 1024**4, "KB": 1000, "MB": 1000**2, "GB": 1000**3, "TB": 1000**4}
+total = 0
+for key in sys.argv[1:]:
+    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*(B|KiB|MiB|GiB|TiB|KB|MB|GB|TB)?", values.get(key, ""))
+    if not m:
+        print("unknown (filesystem did not report snapshot sizes)")
+        sys.exit(0)
+    total += float(m.group(1)) * units[m.group(2) or ""]
+n = total
+unit = "B"
+for u in ("KiB", "MiB", "GiB", "TiB"):
+    if n < 1024:
+        break
+    n /= 1024
+    unit = u
+print(f"approximately {n:.1f} {unit} (exclusive snapshot data)")
+' "$@"
+    else
+        printf '%s\n' "unknown (filesystem did not report snapshot sizes)"
+    fi
+}
+
+
+clean_snapper_snapshots() {
+    print_header "\n>>> Opt-in: old Snapper snapshots"
+
+    if ! command_exists snapper; then
+        print_warning "snapper is not installed. Skipping snapshot cleanup."
+        return 0
+    fi
+    if ! command_exists python3; then
+        print_warning "python3 is required to read the snapshot list safely. Skipping."
+        return 0
+    fi
+
+    local config="${CLEANUP_SNAPPER_CONFIG:-root}"
+    local days
+    days=$(resolve_snapper_days)
+    print_status "Looking for snapshots older than ${days} days in config '${config}'..."
+
+    local listing
+    if ! listing=$(snapper_list_csv "$config" 2>/dev/null); then
+        print_warning "Could not list snapshots (snapper -c ${config} list). Skipping."
+        return 0
+    fi
+    if grep -qi "no permissions" <<< "$listing"; then
+        print_warning "No permission to list snapshots. Skipping."
+        return 0
+    fi
+
+    local candidates
+    candidates=$(printf '%s\n' "$listing" | snapper_candidates_from_csv "$days")
+
+    if [ -z "$candidates" ]; then
+        print_status "No snapshots older than ${days} days (snapshot #0 is never included)."
+        return 0
+    fi
+
+    echo
+    printf '  %-6s %-22s %s\n' "ID" "DATE" "DESCRIPTION"
+    local ids=()
+    local id date_text desc
+    while IFS=$'\t' read -r id date_text desc; do
+        [ -z "$id" ] && continue
+        [ "$id" = "0" ] && continue
+        ids+=("$id")
+        printf '  %-6s %-22s %s\n' "$id" "$date_text" "$desc"
+    done <<< "$candidates"
+
+    if [ "${#ids[@]}" -eq 0 ]; then
+        print_status "No snapshots older than ${days} days (snapshot #0 is never included)."
+        return 0
+    fi
+
+    local cmd=(snapper -c "$config" delete --sync "${ids[@]}")
+    echo
+    if [ "$DRY_RUN_MODE" = true ]; then
+        print_status "[DRY RUN] Would delete ${#ids[@]} snapshot(s). Nothing was deleted."
+        print_status "[DRY RUN] Command: sudo ${cmd[*]}"
+        return 0
+    fi
+
+    local summary="" total fresh fresh_listing snap
+    for snap in "${ids[@]}"; do
+        case "$snap" in
+            ''|0|*[!0-9]*)
+                print_warning "Refusing protected or invalid snapshot ID: $snap. Stopped."
+                return 1
+                ;;
+        esac
+    done
+    while IFS=$'\t' read -r id date_text desc; do
+        [ -n "$id" ] || continue
+        summary+="  Snapshot $id | $date_text | $desc"$'\n'
+    done <<< "$candidates"
+    total=$(snapper_size_summary "$config" "${ids[@]}")
+    optin_final_summary "Snapper snapshots (config: $config)" "${summary%$'\n'}" "$total"
+
+    if confirm_opt_in "Delete these ${#ids[@]} snapshot(s)?"; then
+        if ! fresh_listing=$(snapper_list_csv "$config" 2>/dev/null); then
+            print_warning "Could not recheck snapshots. Nothing was deleted."
+            return 1
+        fi
+        fresh=$(printf '%s\n' "$fresh_listing" | snapper_candidates_from_csv "$days")
+        if [ "$fresh" != "$candidates" ]; then
+            print_warning "Snapshot candidates changed. Nothing was deleted."
+            return 1
+        fi
+        if sudo "${cmd[@]}"; then
+            print_success "Deleted snapshots: ${ids[*]}"
+        else
+            print_error "snapper delete failed."
+        fi
+    else
+        print_status "Snapshot cleanup skipped."
+    fi
+}
+
+show_paccache_size() {
+    local cache_dir="/var/cache/pacman/pkg"
+    if [ -d "$cache_dir" ]; then
+        local usage size
+        if ! usage=$(du -sh "$cache_dir" 2>/dev/null) || [ -z "$usage" ]; then
+            if ! usage=$(sudo -n du -sh "$cache_dir" 2>/dev/null); then
+                usage=""
+            fi
+        fi
+        size=$(printf '%s\n' "$usage" | cut -f1)
+        print_status "Current pacman cache size (${cache_dir}): ${size:-unknown}"
+    else
+        print_warning "Pacman cache directory not found: ${cache_dir}"
+    fi
+}
+
+paccache_candidates() {
+    local choice="$1" option output
+    local -a options=() collected=()
+    case "$choice" in
+        1) options=("-dk1" "-duk0") ;;
+        2) options=("-dk0") ;;
+        *) return 1 ;;
+    esac
+    for option in "${options[@]}"; do
+        output=$(sudo -n paccache "$option" -vv --nocolor -c /var/cache/pacman/pkg 2>/dev/null) || return 1
+        collected+=("$output")
+    done
+    printf '%s\n' "${collected[@]}" | python3 -c '
+import sys
+seen = set()
+for line in sys.stdin:
+    line = line.rstrip("\n")
+    if line.startswith("/var/cache/pacman/pkg/") and line not in seen:
+        seen.add(line)
+        print(line)
+'
+}
+
+run_paccache_choice() {
+    local choice="$1"
+    local -a cmds=()
+    case "$choice" in
+        1)
+            if [ "$DRY_RUN_MODE" = true ]; then
+                cmds=("paccache -dk1" "paccache -duk0")
+            else
+                cmds=("paccache -rk1" "paccache -ruk0")
+            fi
+            ;;
+        2)
+            if [ "$DRY_RUN_MODE" = true ]; then
+                cmds=("paccache -dk0")
+            else
+                cmds=("paccache -rk0")
+            fi
+            ;;
+        *)
+            print_status "Pacman cache cleanup skipped."
+            return 0
+            ;;
+    esac
+
+    local cmd
+    if [ "$DRY_RUN_MODE" = true ]; then
+        for cmd in "${cmds[@]}"; do
+            print_status "[DRY RUN] Would run: sudo ${cmd}"
+            # -d only lists candidates; it does not remove packages.
+            # shellcheck disable=SC2086
+            sudo -n $cmd -c /var/cache/pacman/pkg 2>/dev/null ||
+                $cmd -c /var/cache/pacman/pkg 2>/dev/null ||
+                print_warning "Could not preview: ${cmd}"
+        done
+        return 0
+    fi
+
+    local candidates fresh size total file summary=""
+    if [ ! -d /var/cache/pacman/pkg ] || [ -L /var/cache/pacman/pkg ] ||
+       [ "$(realpath -e -- /var/cache/pacman/pkg)" != /var/cache/pacman/pkg ]; then
+        print_warning "Refusing unsafe pacman cache directory. Stopped."
+        return 1
+    fi
+    if ! candidates=$(paccache_candidates "$choice"); then
+        print_warning "Could not list pacman cache candidates. Nothing was deleted."
+        return 1
+    fi
+    if [ -z "$candidates" ]; then
+        print_status "No pacman cache candidates. Nothing was deleted."
+        return 0
+    fi
+
+    total=0
+    local -a files=()
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        if [ "$(dirname -- "$file")" != /var/cache/pacman/pkg ] ||
+           [ "$(realpath -m -- "$file")" != "$file" ]; then
+            print_warning "Refusing unsafe package cache path: $file. Stopped."
+            return 1
+        fi
+        files+=("$file")
+        size=$(LC_ALL=C du -sb -- "$file" 2>/dev/null | cut -f1) ||
+            size=$(LC_ALL=C sudo -n du -sb -- "$file" 2>/dev/null | cut -f1) || size=""
+        if ! [[ "$size" =~ ^[0-9]+$ ]]; then
+            print_warning "Could not measure package cache file: $file. Nothing was deleted."
+            return 1
+        fi
+        total=$((total + size))
+        summary+="  $file"$'\n'
+    done <<< "$candidates"
+
+    optin_final_summary "pacman cache" "${summary%$'\n'}" "$(optin_human_bytes "$total")"
+    if ! confirm_opt_in "Apply pacman cache option ${choice}?"; then
+        print_status "Pacman cache cleanup skipped."
+        return 0
+    fi
+
+    if ! fresh=$(paccache_candidates "$choice") || [ "$fresh" != "$candidates" ]; then
+        print_warning "Pacman cache candidates changed or could not be rechecked. Nothing was deleted."
+        return 1
+    fi
+    # Remove only the exact files shown in the confirmed summary.
+    if sudo rm -f -- "${files[@]}"; then
+        print_success "Removed ${#files[@]} pacman cache file(s)."
+    else
+        print_error "Pacman cache cleanup failed."
+        return 1
+    fi
+}
+
+interactive_paccache() {
+    print_header "\n>>> Opt-in: interactive pacman cache"
+
+    if ! command_exists paccache; then
+        print_warning "paccache is not installed. Install pacman-contrib to use this menu."
+        print_status "Leaving the existing package-cache fallback unchanged."
+        return 0
+    fi
+
+    show_paccache_size
+    echo
+    echo -e "  ${BOLD}1)${NC} Conservative: keep the latest version, drop uninstalled packages"
+    echo -e "      paccache -rk1 && paccache -ruk0"
+    echo -e "  ${BOLD}2)${NC} Full: remove every cached package version"
+    echo -e "      paccache -rk0"
+    echo -e "  ${BOLD}3)${NC} Skip"
+    echo
+
+    local choice="3"
+    if [ "$OPTIN_MENU_PHASE" = apply ] && [ -n "$OPTIN_SAVED_PACCACHE" ]; then
+        choice="$OPTIN_SAVED_PACCACHE"
+    elif [ -t 0 ] && [ "$AUTO_YES" != true ]; then
+        read -r -p "$(echo -e "${YELLOW}Select option [1-3]:${NC} ")" choice || choice="3"
+    else
+        if [ "$DRY_RUN_MODE" = true ]; then
+            run_paccache_choice 1
+            run_paccache_choice 2
+            return 0
+        fi
+        print_status "No interactive confirmation available. Skipping."
+        return 0
+    fi
+
+    case "$choice" in
+        1|2)
+            if [ "$OPTIN_MENU_PHASE" = preview ]; then
+                OPTIN_SAVED_PACCACHE="$choice"
+            fi
+            run_paccache_choice "$choice"
+            ;;
+        *)
+            if [ "$OPTIN_MENU_PHASE" = preview ]; then
+                OPTIN_SAVED_PACCACHE="3"
+            fi
+            print_status "Pacman cache cleanup skipped."
+            ;;
+    esac
+}
+
+resolve_rust_paths() {
+    local paths=""
+    if [ -n "$RUST_PATHS_CLI" ]; then
+        paths="$RUST_PATHS_CLI"
+    elif [ -n "${CLEANUP_RUST_PATHS:-}" ]; then
+        paths="$CLEANUP_RUST_PATHS"
+    else
+        paths=$(optin_config_value "CLEANUP_RUST_PATHS")
+    fi
+    [ -n "$paths" ] || paths="$TARGET_HOME/Projects:$TARGET_HOME/Repos:$TARGET_HOME/src"
+    if [ -z "$RUST_PATHS_CLI" ]; then
+        paths=$(optin_prompt_value "Rust project roots (colon-separated)" "$paths")
+    fi
+    printf '%s' "$paths"
+}
+
+resolve_rust_excludes() {
+    local excludes=""
+    if [ -n "$RUST_EXCLUDES_CLI" ]; then
+        excludes="$RUST_EXCLUDES_CLI"
+    elif [ -n "${CLEANUP_RUST_EXCLUDES:-}" ]; then
+        excludes="$CLEANUP_RUST_EXCLUDES"
+    else
+        excludes=$(optin_config_value "CLEANUP_RUST_EXCLUDES")
+    fi
+    printf '%s' "$excludes"
+}
+
+rust_target_excluded() {
+    local path="$1"
+    local home="$TARGET_HOME"
+    case "$path" in
+        "$home/.cargo"|"$home/.cargo/"*|"$home/.rustup"|"$home/.rustup/"*) return 0 ;;
+        */Steam|*/Steam/*|*/steamapps|*/steamapps/*|*/.steam|*/.steam/*) return 0 ;;
+    esac
+
+    local excludes
+    excludes=$(resolve_rust_excludes)
+    [ -z "$excludes" ] && return 1
+
+    local pattern
+    local IFS=':'
+    for pattern in $excludes; do
+        [ -z "$pattern" ] && continue
+        # shellcheck disable=SC2254
+        case "$path" in
+            $pattern|$pattern/*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# Print Rust target directories: path<TAB>size<TAB>mtime
+find_rust_targets() {
+    local paths="$1" root canonical target parent size mtime depth
+    local -a root_list=()
+    local -A seen=()
+    depth=$(resolve_optin_maxdepth) || return 1
+    mapfile -t root_list < <(tr ":" "\n" <<< "$paths")
+    for root in "${root_list[@]}"; do
+        [ -n "$root" ] || continue
+        rust_target_excluded "$root" && continue
+        if [ ! -e "$root" ] && [ ! -L "$root" ]; then
+            continue
+        fi
+        if ! optin_guard_path root "$root"; then
+            return 1
+        fi
+        canonical="$OPTIN_GUARDED_PATH"
+        [ -d "$canonical" ] || continue
+        while IFS= read -r -d '' target; do
+            if [ -L "$target" ]; then
+                print_warning "Skipping symlink: $target -> $(realpath -m -- "$target")" >&2
+                continue
+            fi
+            [ -d "$target" ] || continue
+            parent=$(dirname -- "$target")
+            [ -e "$parent/Cargo.toml" ] || [ -L "$parent/Cargo.toml" ] || continue
+            rust_target_excluded "$target" && continue
+            rust_target_excluded "$parent" && continue
+            [ -z "${seen[$target]:-}" ] || continue
+            optin_guard_path rust "$target" "$paths" || continue
+            target="$OPTIN_GUARDED_PATH"
+            [ -z "${seen[$target]:-}" ] || continue
+            seen["$target"]=1
+            size=$(du -sh -- "$target" 2>/dev/null | cut -f1)
+            mtime=$(date -r "$target" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "unknown")
+            printf '%s\t%s\t%s\n' "$target" "${size:-unknown}" "$mtime"
+        done < <(find -P "$canonical" -mindepth 1 -maxdepth "$depth" \
+            \( -name .cargo -o -name .rustup -o -name Steam -o -name steamapps -o -name .steam \) -prune \
+            -o -name target -print0 -prune 2>/dev/null)
+    done
+    return 0
+}
+
+clean_rust_targets() {
+    print_header "\n>>> Opt-in: Rust target/ directories"
+
+    local paths found depth
+    depth=$(resolve_optin_maxdepth) || return 1
+    paths=$(resolve_rust_paths)
+    print_status "Scanning: ${paths} (maximum depth: $depth)"
+
+    if ! found=$(find_rust_targets "$paths"); then
+        print_warning "Rust cleanup stopped. Nothing was deleted."
+        return 1
+    fi
+    if [ -z "$found" ]; then
+        print_status "No Rust target/ directories with a sibling Cargo.toml were found."
+        return 0
+    fi
+
+    echo
+    printf '  %-8s %-18s %s\n' "SIZE" "MODIFIED" "PATH"
+    local target size mtime
+    while IFS=$'\t' read -r target size mtime; do
+        [ -z "$target" ] && continue
+        printf '  %-8s %-18s %s\n' "$size" "$mtime" "$target"
+    done <<< "$found"
+    echo
+
+    local -a selected=()
+    local bytes total=0 summary=""
+    while IFS=$'\t' read -r -u 9 target size mtime; do
+        [ -z "$target" ] && continue
+        if ! optin_guard_path rust "$target" "$paths"; then
+            print_warning "Rust cleanup stopped. Nothing was deleted."
+            return 1
+        fi
+
+        if [ "$DRY_RUN_MODE" = true ]; then
+            print_status "[DRY RUN] Would remove: ${target} (${size}, modified ${mtime})"
+            continue
+        fi
+
+        if [ "$AUTO_YES" = true ] || [ ! -t 0 ]; then
+            confirm_opt_in "Remove ${target} (${size})?" || true
+            print_status "Kept ${target}"
+            continue
+        fi
+
+        if confirm_opt_in "Remove ${target} (${size})?"; then
+            selected+=("$target")
+        else
+            print_status "Kept ${target}"
+        fi
+    done 9<<< "$found"
+
+    [ "$DRY_RUN_MODE" = true ] && return 0
+    [ "${#selected[@]}" -gt 0 ] || return 0
+
+    for target in "${selected[@]}"; do
+        if ! optin_guard_path rust "$target" "$paths"; then
+            print_warning "Rust cleanup stopped. Nothing was deleted."
+            return 1
+        fi
+        if ! bytes=$(du -sb -- "$target" 2>/dev/null | cut -f1) || ! [[ "$bytes" =~ ^[0-9]+$ ]]; then
+            print_warning "Could not measure $target. Rust cleanup stopped. Nothing was deleted."
+            return 1
+        fi
+        total=$((total + bytes))
+        summary+="  $target ($(optin_human_bytes "$bytes"))"$'\n'
+    done
+
+    optin_final_summary "Rust target/ directories" "${summary%$'\n'}" "$(optin_human_bytes "$total")"
+    if ! confirm_opt_in "Delete the ${#selected[@]} selected Rust target/ director(ies)?"; then
+        print_status "Rust cleanup skipped."
+        return 0
+    fi
+
+    # Validate the complete selection before starting any deletion.
+    for target in "${selected[@]}"; do
+        if ! optin_guard_path rust "$target" "$paths"; then
+            print_warning "Rust cleanup stopped. Nothing was deleted."
+            return 1
+        fi
+    done
+    for target in "${selected[@]}"; do
+        if ! optin_guard_path rust "$target" "$paths"; then
+            print_warning "Rust cleanup stopped."
+            return 1
+        fi
+        if rm -rf --one-file-system -- "$OPTIN_GUARDED_PATH"; then
+            print_success "Removed ${OPTIN_GUARDED_PATH}"
+        else
+            print_error "Could not remove $target. Rust cleanup stopped."
+            return 1
+        fi
+    done
+}
+
+clean_protonplus_archives() {
+    print_header "\n>>> Opt-in: ProtonPlus archives"
+
+    local archives="$TARGET_HOME/.cache/ProtonPlus/archives"
+    local depth file size bytes total=0 summary=""
+    local -a files=()
+    if [ ! -e "$archives" ] && [ ! -L "$archives" ]; then
+        # A missing archives directory reached through a symlinked parent is refused, not skipped.
+        if [ -L "$TARGET_HOME/.cache" ] || [ -L "$TARGET_HOME/.cache/ProtonPlus" ]; then
+            optin_guard_path protonroot "$archives" || true
+            print_warning "ProtonPlus cleanup stopped. Nothing was deleted."
+            return 1
+        fi
+        print_warning "ProtonPlus archives directory not found: ${archives}. Skipping."
+        return 0
+    fi
+    if ! optin_guard_path protonroot "$archives"; then
+        print_warning "ProtonPlus cleanup stopped. Nothing was deleted."
+        return 1
+    fi
+    archives="$OPTIN_GUARDED_PATH"
+    depth=$(resolve_optin_maxdepth) || return 1
+
+    while IFS= read -r -d '' file; do
+        if [ -L "$file" ]; then
+            print_warning "Skipping symlink: $file -> $(realpath -m -- "$file")"
+            continue
+        fi
+        if ! optin_guard_path protonplus "$file"; then
+            print_warning "ProtonPlus cleanup stopped. Nothing was deleted."
+            return 1
+        fi
+        file="$OPTIN_GUARDED_PATH"
+        if ! bytes=$(du -sb -- "$file" 2>/dev/null | cut -f1) || ! [[ "$bytes" =~ ^[0-9]+$ ]]; then
+            print_warning "Could not measure $file. ProtonPlus cleanup stopped. Nothing was deleted."
+            return 1
+        fi
+        files+=("$file")
+        total=$((total + bytes))
+        summary+="    $file"$'\n'
+    done < <(find -P "$archives" -mindepth 1 -maxdepth "$depth" \
+        \( -type f -o -type l \) -print0 2>/dev/null)
+
+    if [ "${#files[@]}" -eq 0 ]; then
+        print_status "No ProtonPlus archive files found within depth $depth ($archives). Skipping."
+        return 0
+    fi
+
+    size=$(optin_human_bytes "$total")
+    print_status "ProtonPlus archives: ${#files[@]} file(s), ${size} in ${archives} (maximum depth: $depth)"
+    print_status "Only files inside archives/ are removed. compatdata, runners, and the rest of ProtonPlus stay untouched."
+
+    if [ "$DRY_RUN_MODE" = true ]; then
+        print_status "[DRY RUN] Would delete ${#files[@]} file(s) inside ${archives}"
+        printf '%s' "$summary"
+        return 0
+    fi
+
+    optin_final_summary "ProtonPlus archives" "${summary%$'\n'}" "$size"
+    if ! confirm_opt_in "Delete ${#files[@]} file(s) inside ${archives}?"; then
+        print_status "ProtonPlus archives cleanup skipped."
+        return 0
+    fi
+
+    for file in "${files[@]}"; do
+        if ! optin_guard_path protonplus "$file"; then
+            print_warning "ProtonPlus cleanup stopped. Nothing was deleted."
+            return 1
+        fi
+    done
+    for file in "${files[@]}"; do
+        if ! optin_guard_path protonplus "$file"; then
+            print_warning "ProtonPlus cleanup stopped."
+            return 1
+        fi
+        if ! rm -f -- "$OPTIN_GUARDED_PATH"; then
+            print_error "Could not remove $file. ProtonPlus cleanup stopped."
+            return 1
+        fi
+    done
+    print_success "Deleted files inside ${archives}"
+}
+
+JANITOR_NO_LOGO=false
+[ "${CLEANUP_NO_LOGO:-}" = "1" ] && JANITOR_NO_LOGO=true
+
+render_janitor_logo() {
+    [ -t 1 ] || return 1
+    [ "$JANITOR_NO_LOGO" = true ] && return 1
+    [ "${TERM:-}" = "dumb" ] && return 1
+
+    local script_dir candidate logo="" rendered=""
+    script_dir="$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")"
+    for candidate in \
+        "$script_dir/assets/linuxjanitor-logo.png" \
+        "${XDG_DATA_HOME:-$HOME/.local/share}/linuxjanitor/linuxjanitor-logo.png"; do
+        if [ -f "$candidate" ] && [ -r "$candidate" ] && [ -s "$candidate" ]; then
+            logo="$candidate"
+            break
+        fi
+    done
+    [ -n "$logo" ] || return 1
+
+    if { [ -n "${KITTY_WINDOW_ID:-}" ] || [ "${TERM:-}" = "xterm-kitty" ] || [ "${TERM_PROGRAM:-}" = "ghostty" ]; } &&
+       [ -z "${TMUX:-}" ] && [ -z "${STY:-}" ] && command -v kitten >/dev/null 2>&1; then
+        # Encode the image inline and scale it to five rows at the current cursor.
+        if rendered=$(kitten icat --align left --fit none --stdin=no --transfer-mode=stream \
+            --use-window-size 80,24,800,600 "$logo" </dev/null 2>/dev/null) &&
+           [[ "$rendered" == *$'\033_Ga=T,'* ]]; then
+            rendered=${rendered/$'\033_Ga=T,'/$'\033_Ga=T,r=5,'}
+            printf '%s\n' "$rendered"
+            return 0
+        fi
+    fi
+
+    if command -v chafa >/dev/null 2>&1; then
+        chafa --size 12x5 --animate off "$logo" </dev/null 2>/dev/null && return 0
+    fi
+    if command -v viu >/dev/null 2>&1; then
+        viu -t -h 5 "$logo" </dev/null 2>/dev/null && return 0
+    fi
+    if command -v timg >/dev/null 2>&1; then
+        timg -g12x5 "$logo" </dev/null 2>/dev/null && return 0
+    fi
+    return 1
+}
+
+# Usage: render_janitor_header [subtitle] [badge] [text-only]
+render_janitor_header() {
+    local subtitle="${1:-Main Menu}" badge="${2:-}" text_only="${3:-}"
+    local accent="" title="" muted="" bold="" reset="" badge_color="" note=""
+
+    if [ "$text_only" != "text-only" ]; then
+        if render_janitor_logo; then
+            printf '\n'
+        fi
+    fi
+
+    if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
+        accent=$'\033[1;35m'
+        title=$'\033[1;97m'
+        muted=$'\033[2m'
+        bold=$'\033[1m'
+        reset=$'\033[0m'
+    fi
+
+    printf '%s◈%s %sLinuxJanitor%s  %sv%s  ·  Power User Edition%s\n' \
+        "$accent" "$reset" "$title" "$reset" "$muted" "$SCRIPT_VERSION" "$reset"
+    printf '%s%s%s\n' "$accent" "────────────────────────────────────────────────────" "$reset"
+    printf '%s›%s %s%s%s' "$accent" "$reset" "$bold" "$subtitle" "$reset"
+    if [ -n "$badge" ]; then
+        if [ "$badge" = "APPLY" ]; then
+            note="Deletions require your confirmation"
+            [ -n "$bold" ] && badge_color=$'\033[1;31m'
+        else
+            note="Preview only, nothing is deleted"
+            [ -n "$bold" ] && badge_color=$'\033[1;33m'
+        fi
+        printf '  %s[%s]%s  %s·  %s%s' "$badge_color" "$badge" "$reset" "$muted" "$note" "$reset"
+    fi
+    printf '\n'
+}
+
+janitor_plain_or_color() {
+    if [ -t 1 ]; then
+        "$@"
+    else
+        "$@" | sed -e "s/$(printf '\033')\[[0-9;?]*[A-Za-z]//g"
+    fi
+}
+
+print_optin_menu_choices() {
+    echo -e "  ${BOLD}1)${NC} Old Snapper snapshots"
+    echo -e "  ${BOLD}2)${NC} Interactive pacman cache (paccache)"
+    echo -e "  ${BOLD}3)${NC} Rust target/ directories"
+    echo -e "  ${BOLD}4)${NC} ProtonPlus archives"
+    echo -e "  ${BOLD}5)${NC} All of the above, each with its own confirmation"
+    echo -e "  ${BOLD}6)${NC} Back"
+    echo
+}
+
+show_optin_menu() {
+    echo
+    if [ "$OPTIN_APPLY" = true ] && [ "$DRY_RUN_MODE" != true ]; then
+        render_janitor_header "Opt-in Cleaners" "APPLY"
+    else
+        render_janitor_header "Opt-in Cleaners" "DRY-RUN"
+    fi
+    echo
+    janitor_plain_or_color print_optin_menu_choices
+    local choice=""
+    local prompt="› Choose a cleaner [1-6] › "
+    if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
+        prompt="$(echo -e "${BOLD}${CYAN}${prompt}${NC}")"
+    fi
+    read -r -p "$prompt" choice || choice="6"
+    case "$choice" in
+        1) OPTIN_SNAPPER=true ;;
+        2) OPTIN_PACCACHE=true ;;
+        3) OPTIN_RUST=true ;;
+        4) OPTIN_PROTONPLUS=true ;;
+        5) OPTIN_SNAPPER=true; OPTIN_PACCACHE=true; OPTIN_RUST=true; OPTIN_PROTONPLUS=true ;;
+        *) print_status "No opt-in cleaner selected." ;;
+    esac
+}
+
+run_selected_optin_cleaners() {
+    if [ "$OPTIN_SNAPPER" = true ]; then
+        if [ "$OPTIN_MENU_PHASE" = preview ] && command_exists snapper; then
+            SNAPPER_DAYS_CLI=$(resolve_snapper_days)
+        fi
+        clean_snapper_snapshots
+    fi
+    if [ "$OPTIN_PACCACHE" = true ]; then
+        clean_package_cache
+    fi
+    if [ "$OPTIN_RUST" = true ]; then
+        if [ "$OPTIN_MENU_PHASE" = preview ]; then
+            RUST_PATHS_CLI=$(resolve_rust_paths)
+        fi
+        clean_rust_targets
+    fi
+    [ "$OPTIN_PROTONPLUS" = true ] && clean_protonplus_archives
+    return 0
+}
+
+run_optin_cleaners() {
+    INTERACTIVE_MODE=true
+    OPTIN_AUTHORIZED=false
+    if [ "$OPTIN_MENU" = true ] && [ "$OPTIN_SNAPPER" != true ] && [ "$OPTIN_PACCACHE" != true ] && [ "$OPTIN_RUST" != true ] && [ "$OPTIN_PROTONPLUS" != true ]; then
+        show_optin_menu
+    fi
+
+    if [ "$DRY_RUN_MODE" = true ]; then
+        print_warning "DRY RUN ACTIVE"
+        run_selected_optin_cleaners
+        return 0
+    fi
+
+    if [ "$OPTIN_APPLY" = true ]; then
+        OPTIN_AUTHORIZED=true
+        run_selected_optin_cleaners
+        OPTIN_AUTHORIZED=false
+        return 0
+    fi
+
+    DRY_RUN_MODE=true
+    print_warning "DRY RUN ACTIVE (default). Use --apply to enable confirmed deletions."
+    if [ "$OPTIN_MENU" = true ]; then
+        OPTIN_MENU_PHASE=preview
+    fi
+    run_selected_optin_cleaners
+
+    if [ "$OPTIN_MENU" = true ] &&
+       { [ "$OPTIN_SNAPPER" = true ] || [ "$OPTIN_PACCACHE" = true ] || [ "$OPTIN_RUST" = true ] || [ "$OPTIN_PROTONPLUS" = true ]; } &&
+       [ -t 0 ] && [ "$AUTO_YES" != true ]; then
+        DRY_RUN_MODE=false
+        OPTIN_AUTHORIZED=true
+        if confirm_opt_in "Preview complete. Proceed with the selected opt-in cleaners?"; then
+            OPTIN_MENU_PHASE=apply
+            run_selected_optin_cleaners
+        else
+            print_status "Opt-in cleanup finished. Nothing was deleted."
+        fi
+        OPTIN_AUTHORIZED=false
+        DRY_RUN_MODE=true
+    fi
+    OPTIN_MENU_PHASE=""
+    return 0
+}
+
+
+################################################################################
 # MENUS & ARGUMENTS
 ################################################################################
 
-show_main_menu() {
-    clear
-    print_header "╔═══════════════════════════════════════════════════════════════╗"
-    print_header "║   System Cleanup Enhanced v${SCRIPT_VERSION} - Power User Edition        ║"
-    print_header "║                      Main Menu                                ║"
-    print_header "╚═══════════════════════════════════════════════════════════════╝"
-    echo
+print_main_menu_choices() {
     echo -e "${CYAN}Select a cleanup mode:${NC}"
     echo
-    echo -e "  ${BOLD}1)${NC} ${GREEN}Standard Cleanup${NC} (Recommended - Pkg cache, Trash, Snap, Flatpak, Telegram)"
-    echo -e "  ${BOLD}2)${NC} ${BLUE}Safe Cleanup${NC}     (Temp files, Browser cache only)"
-    echo -e "  ${BOLD}3)${NC} ${RED}Aggressive Cleanup${NC} (Dev junk, Docker, Old Kernels, debtap, pkgfile, /var/log)"
-    echo -e "  ${BOLD}4)${NC} ${YELLOW}Interactive Mode${NC}   (Ask for every step)"
-    echo -e "  ${BOLD}5)${NC} ${PURPLE}Dry Run${NC}            (Simulation only - Aggressive check)"
-    echo -e "  ${BOLD}6)${NC} Exit"
+    echo -e "  ${BOLD}1)${NC} ${GREEN}Standard Cleanup${NC}    (Recommended - Pkg cache, Trash, Snap, Flatpak, Telegram)"
+    echo -e "  ${BOLD}2)${NC} ${BLUE}Safe Cleanup${NC}        (Temp files, Browser cache only)"
+    echo -e "  ${BOLD}3)${NC} ${RED}Aggressive Cleanup${NC}  (Dev junk, Docker, Old Kernels, debtap, pkgfile, /var/log)"
+    echo -e "  ${BOLD}4)${NC} ${YELLOW}Interactive Mode${NC}    (Ask for every step)"
+    echo -e "  ${BOLD}5)${NC} ${PURPLE}Dry Run${NC}             (Simulation only - Aggressive check)"
+    echo -e "  ${BOLD}6)${NC} ${CYAN}Opt-in Cleaners${NC}     (Snapper, paccache, Rust target/, ProtonPlus)"
+    echo -e "  ${BOLD}7)${NC} Exit"
     echo
     
+}
+
+show_main_menu() {
+    if [ -t 1 ]; then
+        clear
+    fi
+    render_janitor_header "Main Menu"
+    echo
+    janitor_plain_or_color print_main_menu_choices
     local choice
-    read -p "$(echo -e ${YELLOW}Select option [1-6]:${NC} )" choice
+    read -p "$(echo -e ${YELLOW}Select option [1-7]:${NC} )" choice
     
     case $choice in
         1) CLEANUP_LEVEL="standard"; INTERACTIVE_MODE=false ;;
@@ -1372,7 +2533,8 @@ show_main_menu() {
         3) CLEANUP_LEVEL="aggressive"; INTERACTIVE_MODE=false ;;
         4) CLEANUP_LEVEL="standard"; INTERACTIVE_MODE=true ;;
         5) DRY_RUN_MODE=true; CLEANUP_LEVEL="aggressive" ;;
-        6) echo "Bye!"; exit 0 ;;
+        6) OPTIN_MENU=true; INTERACTIVE_MODE=true ;;
+        7) echo "Bye!"; exit 0 ;;
         *) echo "Invalid option"; sleep 1; show_main_menu ;;
     esac
 }
@@ -1394,10 +2556,28 @@ ${BOLD}OPTIONS:${NC}
     -y, --yes           Automatic mode
     -d, --dry-run       Show what would happen
     --no-backup         Skip backup generation
+    --no-logo           Use a text-only header (also: CLEANUP_NO_LOGO=1)
     -u, --user USER     Run cleanup for a specific user (default: current user)
     -a, --all-users     Clean all users on the system (with confirmation)
     -h, --help          Show this help message
     --version           Show version
+
+${BOLD}OPT-IN CLEANERS:${NC}
+    --opt-in                 Open the opt-in cleaner menu
+    --snapper-snapshots      List old Snapper snapshots and ask before deleting
+    --interactive-paccache   Choose how to trim the pacman cache
+    --rust-targets           List Rust target/ directories and ask before deleting
+    --protonplus-archives    List ProtonPlus archive files and ask before deleting
+    --snapshot-days N        Snapshot age threshold in days (default: 7)
+    --rust-paths PATHS       Colon-separated roots to scan for Rust target/ dirs
+    --rust-excludes PATTERNS Colon-separated path patterns to skip
+    --maxdepth N             Maximum opt-in scan depth (default: 6)
+    --apply                  Enable opt-in deletions after interactive confirmation
+
+    Opt-in cleaners never run during automatic cleanup. They default to dry-run.
+    Even with --apply, deletion always needs an explicit interactive confirmation.
+    --dry-run takes precedence over --apply.
+    Optional settings: ~/.config/system-cleanup-enhanced.conf
 
 ${BOLD}EXAMPLES:${NC}
     $(basename "$0")                    # Interactive menu
@@ -1420,6 +2600,7 @@ parse_arguments() {
             -y|--yes) AUTO_YES=true; INTERACTIVE_MODE=false; shift ;;
             -d|--dry-run) DRY_RUN_MODE=true; shift ;;
             --no-backup) ENABLE_BACKUP=false; shift ;;
+            --no-logo) JANITOR_NO_LOGO=true; shift ;;
             -u|--user)
                 if [ -z "${2:-}" ]; then
                     print_error "--user requires an argument"
@@ -1437,6 +2618,44 @@ parse_arguments() {
                 exit 0
                 ;;
             -h|--help) show_help; exit 0 ;;
+            --apply) OPTIN_APPLY=true; shift ;;
+            --maxdepth)
+                if [ -z "${2:-}" ]; then
+                    print_error "--maxdepth requires an integer from 1 to 100"
+                    exit 1
+                fi
+                OPTIN_MAXDEPTH_CLI="$2"
+                shift 2
+                ;;
+            --opt-in) OPTIN_MENU=true; shift ;;
+            --snapper-snapshots) OPTIN_SNAPPER=true; shift ;;
+            --interactive-paccache) OPTIN_PACCACHE=true; shift ;;
+            --rust-targets) OPTIN_RUST=true; shift ;;
+            --protonplus-archives) OPTIN_PROTONPLUS=true; shift ;;
+            --snapshot-days)
+                if [ -z "${2:-}" ] || ! [[ "$2" =~ ^[0-9]+$ ]]; then
+                    print_error "--snapshot-days requires a non-negative integer"
+                    exit 1
+                fi
+                SNAPPER_DAYS_CLI="$2"
+                shift 2
+                ;;
+            --rust-paths)
+                if [ -z "${2:-}" ]; then
+                    print_error "--rust-paths requires an argument"
+                    exit 1
+                fi
+                RUST_PATHS_CLI="$2"
+                shift 2
+                ;;
+            --rust-excludes)
+                if [ -z "${2:-}" ]; then
+                    print_error "--rust-excludes requires an argument"
+                    exit 1
+                fi
+                RUST_EXCLUDES_CLI="$2"
+                shift 2
+                ;;
             *)
                 print_warning "Unknown option: $1"
                 shift
@@ -1446,8 +2665,14 @@ parse_arguments() {
 }
 
 main() {
-    # If no arguments provided, show interactive menu
-    if [ $# -eq 0 ]; then
+    local menu_only=true arg
+    for arg in "$@"; do
+        [ "$arg" = "--no-logo" ] || menu_only=false
+    done
+
+    # Display options alone still open the interactive menu
+    if [ "$menu_only" = true ]; then
+        parse_arguments "$@"
         show_main_menu
     else
         parse_arguments "$@"
@@ -1455,6 +2680,16 @@ main() {
     
     # Resolve target user and home directory
     resolve_target_user
+
+    if optin_requested; then
+        run_optin_cleaners
+        return 0
+    fi
+
+    if [ "$OPTIN_APPLY" = true ]; then
+        print_error "--apply requires an opt-in cleaner option."
+        return 1
+    fi
     
     # Handle --all-users mode
     if [ "$ALL_USERS_MODE" = true ]; then
@@ -1468,9 +2703,7 @@ main() {
         configure_cleanup_level
         load_config
 
-        print_header "╔═══════════════════════════════════════════════════════════════╗"
-        print_header "║   System Cleanup Enhanced v${SCRIPT_VERSION} - All Users Mode            ║"
-        print_header "╚═══════════════════════════════════════════════════════════════╝"
+        render_janitor_header "All Users Mode" "" "text-only"
         echo
 
         if [ "$DRY_RUN_MODE" = true ]; then
@@ -1509,9 +2742,11 @@ main() {
     load_config
     
     # Header
-    print_header "╔═══════════════════════════════════════════════════════════════╗"
-    print_header "║   System Cleanup Enhanced v${SCRIPT_VERSION} - Mode: ${CLEANUP_LEVEL^^}          ║"
-    print_header "╚═══════════════════════════════════════════════════════════════╝"
+    if [ "$DRY_RUN_MODE" = true ]; then
+        render_janitor_header "Mode: ${CLEANUP_LEVEL^^}" "DRY-RUN" "text-only"
+    else
+        render_janitor_header "Mode: ${CLEANUP_LEVEL^^}" "" "text-only"
+    fi
     echo
     
     # Sudo check if needed
